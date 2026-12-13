@@ -1,28 +1,40 @@
 
 import os
-import json
+import re
 import subprocess
 import tempfile
 from pathlib import Path
 
-from openai import OpenAI
+from faster_whisper import WhisperModel
 
 WORK_DIR = Path(os.getenv("WORK_DIR", "work"))
 AUDIO_CHUNK_SECONDS = 480
 
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
 
-TEXT_MODEL = os.getenv("OPENAI_TEXT_MODEL", "gpt-4.1-mini")
+_model = None
+
+
+def get_model():
+    global _model
+
+    if _model is None:
+        print(f"Загружаю бесплатную модель Whisper: {WHISPER_MODEL}")
+
+        _model = WhisperModel(
+            WHISPER_MODEL,
+            device="cpu",
+            compute_type="int8",
+        )
+
+    return _model
 
 
 def extract_audio_chunks(video_path):
-    """
-    Извлекает звук частями по 8 минут.
-    Это позволяет не отправлять слишком большие файлы.
-    """
     WORK_DIR.mkdir(parents=True, exist_ok=True)
 
     temp_dir = tempfile.TemporaryDirectory()
+
     output_pattern = str(
         Path(temp_dir.name) / "audio_%03d.mp3"
     )
@@ -34,6 +46,7 @@ def extract_audio_chunks(video_path):
             "-i", str(video_path),
             "-vn",
             "-ac", "1",
+            "-ar", "16000",
             "-b:a", "64k",
             "-f", "segment",
             "-segment_time", str(AUDIO_CHUNK_SECONDS),
@@ -56,11 +69,9 @@ def extract_audio_chunks(video_path):
 
 
 def transcribe_video(video_path):
-    """
-    Распознаёт речь и сохраняет временные отметки.
-    """
-    if not os.getenv("OPENAI_API_KEY"):
-        raise RuntimeError("Не задан OPENAI_API_KEY в Railway.")
+    print("Начинаю бесплатное распознавание речи...")
+
+    model = get_model()
 
     temp_dir, chunks = extract_audio_chunks(video_path)
 
@@ -70,38 +81,100 @@ def transcribe_video(video_path):
         for index, audio_file in enumerate(chunks):
             offset = index * AUDIO_CHUNK_SECONDS
 
-            with open(audio_file, "rb") as audio:
-                result = client.audio.transcriptions.create(
-                    model="whisper-1",
-                    file=audio,
-                    response_format="verbose_json",
-                    timestamp_granularities=["segment"],
-                )
+            print(
+                f"Распознаю аудиофрагмент {index + 1}/{len(chunks)}..."
+            )
 
-            for segment in result.segments:
-                transcript_segments.append({
-                    "start": round(
-                        offset + segment.start, 2
-                    ),
-                    "end": round(
-                        offset + segment.end, 2
-                    ),
-                    "text": segment.text.strip(),
-                })
+            segments, info = model.transcribe(
+                str(audio_file),
+                language="ru",
+                beam_size=5,
+                vad_filter=True,
+            )
+
+            for segment in segments:
+                text = segment.text.strip()
+
+                if text:
+                    transcript_segments.append({
+                        "start": round(offset + segment.start, 2),
+                        "end": round(offset + segment.end, 2),
+                        "text": text,
+                    })
 
     finally:
         temp_dir.cleanup()
 
     if not transcript_segments:
-        raise RuntimeError("Не удалось распознать речь.")
+        raise RuntimeError(
+            "Whisper не распознал речь в видео."
+        )
+
+    print(
+        f"Распознано фрагментов речи: {len(transcript_segments)}"
+    )
 
     return transcript_segments
 
 
+KEYWORDS = {
+    "эмоции": [
+        "боже", "капец", "офигеть", "жесть", "ужас",
+        "страшно", "страшный", "страшная", "страшное",
+        "невероятно", "шок", "шокирован", "кошмар",
+        "обалдеть", "ого", "вау", "не может быть",
+    ],
+    "реакции": [
+        "ах", "ой", "ааа", "кричи", "кричать",
+        "испугался", "испугалась", "испугались",
+        "смеюсь", "смешно", "ха-ха", "хаха",
+        "ржу", "угар", "неожиданно",
+    ],
+    "интрига": [
+        "что это", "кто там", "что происходит",
+        "подожди", "смотрите", "внимание",
+        "вдруг", "внезапно", "непонятно",
+        "никогда", "первый раз", "секунду",
+    ],
+    "сильные фразы": [
+        "я не верю", "это конец", "мы пропали",
+        "это невозможно", "я в шоке",
+        "что за", "ты видел", "вы видели",
+    ],
+}
+
+
+def score_text(text):
+    normalized = text.lower()
+    score = 0
+    reasons = []
+
+    for category, words in KEYWORDS.items():
+        if any(word in normalized for word in words):
+            score += 3
+            reasons.append(category)
+
+    if "!" in text:
+        score += 2
+        reasons.append("восклицание")
+
+    if "?" in text:
+        score += 1
+        reasons.append("вопрос")
+
+    if re.search(r"\b(ах|ой|аа+|ого|вау)\b", normalized):
+        score += 2
+        reasons.append("эмоциональная реакция")
+
+    word_count = len(normalized.split())
+
+    if word_count >= 8:
+        score += 1
+
+    return score, reasons
+
+
 def find_highlights(video_path, max_clips=10):
-    """
-    Анализирует расшифровку и ищет лучшие моменты.
-    """
     segments = transcribe_video(video_path)
 
     duration_result = subprocess.run(
@@ -119,96 +192,117 @@ def find_highlights(video_path, max_clips=10):
 
     video_duration = float(duration_result.stdout.strip())
 
-    # Не рассматриваем последние 10% видео.
     safe_limit = video_duration * 0.90
 
-    safe_segments = [
-        segment for segment in segments
-        if segment["start"] < safe_limit
-    ]
+    candidates = []
 
-    transcript = "\n".join(
-        f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}"
-        for s in safe_segments
+    for segment in segments:
+        start = max(0, segment["start"] - 5)
+        end = min(start + 35, safe_limit)
+
+        if end - start < 20:
+            continue
+
+        window_segments = [
+            item for item in segments
+            if item["start"] < end
+            and item["end"] > start
+        ]
+
+        if not window_segments:
+            continue
+
+        text = " ".join(
+            item["text"] for item in window_segments
+        )
+
+        score, reasons = score_text(text)
+
+        # Небольшой бонус за содержательные фрагменты.
+        word_count = len(text.split())
+
+        if word_count >= 20:
+            score += 2
+
+        if word_count >= 40:
+            score += 1
+
+        candidates.append({
+            "start": round(start, 1),
+            "end": round(end, 1),
+            "duration": round(end - start, 1),
+            "score": score,
+            "reason": (
+                ", ".join(reasons)
+                if reasons
+                else "Интересный фрагмент речи"
+            ),
+            "hook": (
+                text[:120] + "..."
+                if len(text) > 120
+                else text
+            ),
+        })
+
+    if not candidates:
+        raise RuntimeError(
+            "Не удалось подобрать фрагменты для нарезки."
+        )
+
+    candidates.sort(
+        key=lambda item: item["score"],
+        reverse=True,
     )
-
-    if not transcript.strip():
-        raise RuntimeError("Нет текста для анализа.")
-
-    prompt = f"""
-Ты профессиональный редактор коротких вирусных роликов TikTok.
-
-Найди до {max_clips} самых интересных фрагментов видео.
-
-Ищи:
-- сильные эмоции и реакции;
-- неожиданные ситуации;
-- страшные и смешные моменты;
-- напряжение и интригу;
-- яркие фразы;
-- моменты, из которых можно сделать цепляющий ролик.
-
-Правила:
-- Каждый фрагмент должен длиться от 20 до 55 секунд.
-- Не выбирай фрагменты после отметки {safe_limit:.1f} секунд.
-- Не раскрывай концовку и главные развязки.
-- Не придумывай события, которых нет в расшифровке.
-- Начало фрагмента должно быть интересным.
-- Выбирай разные моменты, не повторяй один эпизод.
-
-Расшифровка с временными отметками:
-{transcript}
-
-Верни только JSON такого вида:
-
-{{
-  "highlights": [
-    {{
-      "start": 120.0,
-      "end": 155.0,
-      "reason": "Почему момент интересный",
-      "hook": "Идея цепляющего начала"
-    }}
-  ]
-}}
-"""
-
-    response = client.responses.create(
-        model=TEXT_MODEL,
-        input=prompt,
-    )
-
-    answer = response.output_text.strip()
-
-    if answer.startswith("```"):
-        answer = answer.replace("```json", "", 1)
-        answer = answer.replace("```", "").strip()
-
-    data = json.loads(answer)
 
     highlights = []
 
-    for item in data.get("highlights", []):
-        start = float(item["start"])
-        end = float(item["end"])
+    for candidate in candidates:
+        overlaps = False
 
-        if (
-            start >= 0
-            and end > start
-            and end - start >= 20
-            and end - start <= 55
-            and end <= safe_limit
-        ):
+        for chosen in highlights:
+            overlap_start = max(
+                candidate["start"],
+                chosen["start"],
+            )
+
+            overlap_end = min(
+                candidate["end"],
+                chosen["end"],
+            )
+
+            overlap = max(0, overlap_end - overlap_start)
+
+            shorter_duration = min(
+                candidate["duration"],
+                chosen["duration"],
+            )
+
+            if shorter_duration and overlap / shorter_duration > 0.5:
+                overlaps = True
+                break
+
+        if not overlaps:
             highlights.append({
-                "start": start,
-                "end": end,
-                "duration": round(end - start, 1),
-                "reason": str(item.get("reason", "")),
-                "hook": str(item.get("hook", "")),
+                "start": candidate["start"],
+                "end": candidate["end"],
+                "duration": candidate["duration"],
+                "reason": candidate["reason"],
+                "hook": candidate["hook"],
             })
+
+        if len(highlights) >= max_clips:
+            break
+
+    if not highlights:
+        raise RuntimeError(
+            "Не удалось найти неповторяющиеся фрагменты."
+        )
+
+    print(f"Найдено интересных фрагментов: {len(highlights)}")
 
     return highlights
 
 
 if __name__ == "__main__":
-    print("Модуль ИИ TohaPlay AutoClips готов.")
+    print("Бесплатный анализатор TohaPlay AutoClips готов.")
+
