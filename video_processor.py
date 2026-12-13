@@ -46,23 +46,52 @@ def get_video_duration(video_path):
     return float(result.stdout.strip())
 
 
+
 def download_video(url):
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+
     check_dependencies()
     prepare_directories()
 
+    # Очищаем ссылку от пробелов и рекламных параметров
+    url = url.strip()
+    parts = urlsplit(url)
+
+    clean_query = [
+        (key, value)
+        for key, value in parse_qsl(parts.query)
+        if not key.lower().startswith("utm_")
+    ]
+
+    url = urlunsplit((
+        parts.scheme,
+        parts.netloc,
+        parts.path,
+        urlencode(clean_query),
+        ""
+    ))
+
     output_template = str(DOWNLOAD_DIR / "source.%(ext)s")
 
-    subprocess.run(
+    result = subprocess.run(
         [
             "yt-dlp",
             "--no-playlist",
+            "--no-warnings",
             "-f", "bv*+ba/b",
             "--merge-output-format", "mp4",
             "-o", output_template,
             url,
         ],
-        check=True,
+        capture_output=True,
+        text=True,
     )
+
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout or "Причина не указана")
+        raise RuntimeError(
+            "Ошибка скачивания YouTube:\n" + details[-4000:]
+        )
 
     files = [
         p for p in DOWNLOAD_DIR.iterdir()
@@ -73,6 +102,7 @@ def download_video(url):
         raise RuntimeError("Не удалось найти загруженное видео.")
 
     return max(files, key=lambda p: p.stat().st_mtime)
+
 
 
 def make_clip(video_path, start_seconds, duration_seconds, output_name):
