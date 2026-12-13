@@ -1,1 +1,423 @@
 
+import os
+import sqlite3
+import logging
+from datetime import datetime, timezone
+
+from telegram import Update, ReplyKeyboardMarkup
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    ConversationHandler,
+    ContextTypes,
+    filters,
+)
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
+DB_PATH = os.getenv("DATABASE_PATH", "tohaplay.db")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s: %(message)s",
+)
+
+NAME, SOURCE, CHANNEL, HASHTAGS, NOTES = range(5)
+
+MENU = ReplyKeyboardMarkup(
+    [
+        ["➕ Новая кампания", "📁 Мои кампании"],
+        ["▶️ Активные кампании", "⏸ Остановить кампанию"],
+        ["📊 Статистика", "ℹ️ Помощь"],
+    ],
+    resize_keyboard=True,
+)
+
+
+def get_db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init_db():
+    with get_db() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS campaigns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                hashtags TEXT DEFAULT '',
+                notes TEXT DEFAULT '',
+                status TEXT DEFAULT 'draft',
+                created_at TEXT NOT NULL
+            )
+        """)
+
+
+def is_admin(update):
+    return (
+        ADMIN_ID.isdigit()
+        and str(update.effective_user.id) == ADMIN_ID
+    )
+
+
+async def deny(update):
+    await update.effective_message.reply_text(
+        "⛔ У тебя нет доступа к панели администратора."
+    )
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await deny(update)
+        return
+
+    await update.message.reply_text(
+        "🔥 Добро пожаловать в TohaPlay AutoClips!\n\n"
+        "Управляй своими видеокампаниями прямо здесь.",
+        reply_markup=MENU,
+    )
+
+
+async def new_campaign(update, context):
+    if not is_admin(update):
+        await deny(update)
+        return ConversationHandler.END
+
+    context.user_data.clear()
+
+    await update.message.reply_text(
+        "📌 Введи название новой кампании:"
+    )
+
+    return NAME
+
+
+async def get_name(update, context):
+    value = update.message.text.strip()
+
+    if not 2 <= len(value) <= 100:
+        await update.message.reply_text(
+            "Название должно содержать от 2 до 100 символов."
+        )
+        return NAME
+
+    context.user_data["name"] = value
+
+    await update.message.reply_text(
+        "🎬 Отправь ссылку на исходное YouTube-видео:"
+    )
+
+    return SOURCE
+
+
+async def get_source(update, context):
+    value = update.message.text.strip()
+
+    if not value.startswith(("https://", "http://")):
+        await update.message.reply_text(
+            "Отправь корректную ссылку, начинающуюся с https://"
+        )
+        return SOURCE
+
+    context.user_data["source_url"] = value
+
+    await update.message.reply_text(
+        "📢 Укажи канал для упоминания:"
+    )
+
+    return CHANNEL
+
+
+async def get_channel(update, context):
+    context.user_data["channel"] = update.message.text.strip()
+
+    await update.message.reply_text(
+        "🏷 Введи обязательные хэштеги.\n"
+        "Если их нет, отправь дефис (-)."
+    )
+
+    return HASHTAGS
+
+
+async def get_hashtags(update, context):
+    value = update.message.text.strip()
+
+    context.user_data["hashtags"] = (
+        "" if value == "-" else value
+    )
+
+    await update.message.reply_text(
+        "📝 Введи дополнительные правила кампании.\n"
+        "Если правил нет, отправь дефис (-)."
+    )
+
+    return NOTES
+
+
+async def get_notes(update, context):
+    value = update.message.text.strip()
+
+    data = context.user_data
+
+    with get_db() as con:
+        cur = con.execute(
+            """
+            INSERT INTO campaigns
+            (name, source_url, channel, hashtags,
+             notes, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                data["name"],
+                data["source_url"],
+                data["channel"],
+                data["hashtags"],
+                "" if value == "-" else value,
+                "draft",
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+
+        campaign_id = cur.lastrowid
+
+    context.user_data.clear()
+
+    await update.message.reply_text(
+        f"✅ Кампания #{campaign_id} сохранена!\n\n"
+        "Статус: Черновик.\n"
+        "Обработка видео пока не запущена.",
+        reply_markup=MENU,
+    )
+
+    return ConversationHandler.END
+
+
+async def cancel(update, context):
+    context.user_data.clear()
+
+    await update.message.reply_text(
+        "Создание кампании отменено.",
+        reply_markup=MENU,
+    )
+
+    return ConversationHandler.END
+
+
+async def list_campaigns(update, context):
+    if not is_admin(update):
+        await deny(update)
+        return
+
+    with get_db() as con:
+        rows = con.execute(
+            "SELECT * FROM campaigns ORDER BY id DESC"
+        ).fetchall()
+
+    if not rows:
+        await update.message.reply_text(
+            "Кампаний пока нет.",
+            reply_markup=MENU,
+        )
+        return
+
+    for row in rows:
+        await update.message.reply_text(
+            f"📁 {row['name']}\n"
+            f"ID: {row['id']}\n"
+            f"Статус: {row['status']}\n"
+            f"Видео: {row['source_url']}\n"
+            f"Канал: {row['channel']}\n"
+            f"Хэштеги: {row['hashtags']}"
+        )
+
+
+async def active_campaigns(update, context):
+    if not is_admin(update):
+        await deny(update)
+        return
+
+    with get_db() as con:
+        rows = con.execute(
+            "SELECT id, name FROM campaigns WHERE status='active'"
+        ).fetchall()
+
+    if not rows:
+        await update.message.reply_text(
+            "Активных кампаний нет.",
+            reply_markup=MENU,
+        )
+        return
+
+    result = "\n".join(
+        f"#{row['id']} — {row['name']}"
+        for row in rows
+    )
+
+    await update.message.reply_text(
+        "▶️ Активные кампании:\n" + result
+    )
+
+
+async def stop_campaign(update, context):
+    if not is_admin(update):
+        await deny(update)
+        return
+
+    await update.message.reply_text(
+        "Чтобы остановить кампанию, отправь:\n"
+        "/stop ID"
+    )
+
+
+async def stop_command(update, context):
+    if not is_admin(update):
+        await deny(update)
+        return
+
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "Формат команды: /stop ID"
+        )
+        return
+
+    with get_db() as con:
+        cur = con.execute(
+            """
+            UPDATE campaigns
+            SET status='paused'
+            WHERE id=? AND status='active'
+            """,
+            (int(context.args[0]),),
+        )
+
+    if cur.rowcount:
+        message = "⏸ Кампания остановлена."
+    else:
+        message = "Активная кампания не найдена."
+
+    await update.message.reply_text(message)
+
+
+async def statistics(update, context):
+    if not is_admin(update):
+        await deny(update)
+        return
+
+    with get_db() as con:
+        total = con.execute(
+            "SELECT COUNT(*) FROM campaigns"
+        ).fetchone()[0]
+
+        active = con.execute(
+            "SELECT COUNT(*) FROM campaigns WHERE status='active'"
+        ).fetchone()[0]
+
+        drafts = con.execute(
+            "SELECT COUNT(*) FROM campaigns WHERE status='draft'"
+        ).fetchone()[0]
+
+        paused = con.execute(
+            "SELECT COUNT(*) FROM campaigns WHERE status='paused'"
+        ).fetchone()[0]
+
+    await update.message.reply_text(
+        f"📊 Статистика TohaPlay AutoClips\n\n"
+        f"Всего кампаний: {total}\n"
+        f"Активных: {active}\n"
+        f"Черновиков: {drafts}\n"
+        f"На паузе: {paused}",
+        reply_markup=MENU,
+    )
+
+
+async def help_command(update, context):
+    if not is_admin(update):
+        await deny(update)
+        return
+
+    await update.message.reply_text(
+        "ℹ️ TohaPlay AutoClips\n\n"
+        "/start — главное меню\n"
+        "/cancel — отменить создание кампании\n"
+        "/stop ID — остановить кампанию\n\n"
+        "Сейчас доступны управление кампаниями "
+        "и сохранение их настроек.",
+        reply_markup=MENU,
+    )
+
+
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN")
+
+    if not ADMIN_ID.isdigit():
+        raise RuntimeError("Не задан корректный ADMIN_ID")
+
+    init_db()
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    conversation = ConversationHandler(
+        entry_points=[
+            MessageHandler(
+                filters.Regex("^➕ Новая кампания$"),
+                new_campaign,
+            )
+        ],
+        states={
+            NAME: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, get_name)
+            ],
+            SOURCE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, get_source)
+            ],
+            CHANNEL: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, get_channel)
+            ],
+            HASHTAGS: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, get_hashtags)
+            ],
+            NOTES: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, get_notes)
+            ],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+        allow_reentry=True,
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("stop", stop_command))
+    app.add_handler(conversation)
+
+    app.add_handler(
+        MessageHandler(filters.Regex("^📁 Мои кампании$"), list_campaigns)
+    )
+
+    app.add_handler(
+        MessageHandler(filters.Regex("^▶️ Активные кампании$"), active_campaigns)
+    )
+
+    app.add_handler(
+        MessageHandler(filters.Regex("^⏸ Остановить кампанию$"), stop_campaign)
+    )
+
+    app.add_handler(
+        MessageHandler(filters.Regex("^📊 Статистика$"), statistics)
+    )
+
+    app.add_handler(
+        MessageHandler(filters.Regex("^ℹ️ Помощь$"), help_command)
+    )
+
+    logging.info("TohaPlay AutoClips запущен")
+
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
