@@ -70,6 +70,18 @@ def init_db():
                 source_type TEXT NOT NULL DEFAULT 'youtube',
             )
         """)
+        columns = [
+            row["name"]
+            for row in con.execute(
+                "PRAGMA table_info(campaigns)"
+            ).fetchall()
+        ]
+
+        if "source_type" not in columns:
+            con.execute(
+                "ALTER TABLE campaigns "
+                "ADD COLUMN source_type TEXT NOT NULL DEFAULT 'youtube'"
+            )
 
 
 def is_admin(update):
