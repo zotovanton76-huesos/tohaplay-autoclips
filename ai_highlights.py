@@ -12,7 +12,7 @@ AUDIO_CHUNK_SECONDS = 480
 
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
-TEXT_MODEL = os.getenv("OPENAI_TEXT_MODEL", "gpt-6-luna")
+TEXT_MODEL = os.getenv("OPENAI_TEXT_MODEL", "gpt-4.1-mini")
 
 
 def extract_audio_chunks(video_path):
