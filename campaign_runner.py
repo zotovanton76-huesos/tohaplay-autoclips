@@ -1,6 +1,3 @@
-
-from pathlib import Path
-
 from video_processor import WORK_DIR, make_clip
 from source_downloader import download_source
 from ai_highlights import find_highlights
@@ -12,12 +9,10 @@ def process_campaign(source_url, campaign_id, source_type="youtube"):
     ищет интересные моменты и создаёт вертикальные ролики.
     """
 
-    download_dir = WORK_DIR / "downloads"
-
     video_path = download_source(
         source_url,
         source_type,
-        download_dir,
+        WORK_DIR / "downloads",
         f"campaign_{campaign_id}_source",
     )
 
