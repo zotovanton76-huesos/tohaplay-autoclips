@@ -2,6 +2,7 @@
 import os
 import sqlite3
 import logging
+import asyncio
 from datetime import datetime, timezone
 
 from telegram import Update, ReplyKeyboardMarkup
@@ -14,6 +15,8 @@ from telegram.ext import (
     filters,
 )
 
+from campaign_runner import process_campaign
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 DB_PATH = os.getenv("DATABASE_PATH", "tohaplay.db")
@@ -24,6 +27,8 @@ logging.basicConfig(
 )
 
 NAME, SOURCE, CHANNEL, HASHTAGS, NOTES = range(5)
+
+PROCESS_LOCK = asyncio.Lock()
 
 MENU = ReplyKeyboardMarkup(
     [
@@ -59,7 +64,8 @@ def init_db():
 
 def is_admin(update):
     return (
-        ADMIN_ID.isdigit()
+        update.effective_user is not None
+        and ADMIN_ID.isdigit()
         and str(update.effective_user.id) == ADMIN_ID
     )
 
@@ -70,14 +76,16 @@ async def deny(update):
     )
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start(update, context):
     if not is_admin(update):
         await deny(update)
         return
 
     await update.message.reply_text(
         "🔥 Добро пожаловать в TohaPlay AutoClips!\n\n"
-        "Управляй своими видеокампаниями прямо здесь.",
+        "Управляй видеокампаниями прямо здесь.\n\n"
+        "Для обработки кампании используй:\n"
+        "/process ID",
         reply_markup=MENU,
     )
 
@@ -92,7 +100,6 @@ async def new_campaign(update, context):
     await update.message.reply_text(
         "📌 Введи название новой кампании:"
     )
-
     return NAME
 
 
@@ -110,7 +117,6 @@ async def get_name(update, context):
     await update.message.reply_text(
         "🎬 Отправь ссылку на исходное YouTube-видео:"
     )
-
     return SOURCE
 
 
@@ -128,7 +134,6 @@ async def get_source(update, context):
     await update.message.reply_text(
         "📢 Укажи канал для упоминания:"
     )
-
     return CHANNEL
 
 
@@ -139,28 +144,22 @@ async def get_channel(update, context):
         "🏷 Введи обязательные хэштеги.\n"
         "Если их нет, отправь дефис (-)."
     )
-
     return HASHTAGS
 
 
 async def get_hashtags(update, context):
     value = update.message.text.strip()
-
-    context.user_data["hashtags"] = (
-        "" if value == "-" else value
-    )
+    context.user_data["hashtags"] = "" if value == "-" else value
 
     await update.message.reply_text(
         "📝 Введи дополнительные правила кампании.\n"
         "Если правил нет, отправь дефис (-)."
     )
-
     return NOTES
 
 
 async def get_notes(update, context):
     value = update.message.text.strip()
-
     data = context.user_data
 
     with get_db() as con:
@@ -181,18 +180,16 @@ async def get_notes(update, context):
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
-
         campaign_id = cur.lastrowid
 
     context.user_data.clear()
 
     await update.message.reply_text(
         f"✅ Кампания #{campaign_id} сохранена!\n\n"
-        "Статус: Черновик.\n"
-        "Обработка видео пока не запущена.",
+        "Чтобы начать поиск интересных моментов, отправь:\n"
+        f"/process {campaign_id}",
         reply_markup=MENU,
     )
-
     return ConversationHandler.END
 
 
@@ -203,7 +200,6 @@ async def cancel(update, context):
         "Создание кампании отменено.",
         reply_markup=MENU,
     )
-
     return ConversationHandler.END
 
 
@@ -218,10 +214,7 @@ async def list_campaigns(update, context):
         ).fetchall()
 
     if not rows:
-        await update.message.reply_text(
-            "Кампаний пока нет.",
-            reply_markup=MENU,
-        )
+        await update.message.reply_text("Кампаний пока нет.")
         return
 
     for row in rows:
@@ -231,7 +224,8 @@ async def list_campaigns(update, context):
             f"Статус: {row['status']}\n"
             f"Видео: {row['source_url']}\n"
             f"Канал: {row['channel']}\n"
-            f"Хэштеги: {row['hashtags']}"
+            f"Хэштеги: {row['hashtags']}\n\n"
+            f"Запуск: /process {row['id']}"
         )
 
 
@@ -246,10 +240,7 @@ async def active_campaigns(update, context):
         ).fetchall()
 
     if not rows:
-        await update.message.reply_text(
-            "Активных кампаний нет.",
-            reply_markup=MENU,
-        )
+        await update.message.reply_text("Активных кампаний нет.")
         return
 
     result = "\n".join(
@@ -259,17 +250,6 @@ async def active_campaigns(update, context):
 
     await update.message.reply_text(
         "▶️ Активные кампании:\n" + result
-    )
-
-
-async def stop_campaign(update, context):
-    if not is_admin(update):
-        await deny(update)
-        return
-
-    await update.message.reply_text(
-        "Чтобы остановить кампанию, отправь:\n"
-        "/stop ID"
     )
 
 
@@ -294,12 +274,145 @@ async def stop_command(update, context):
             (int(context.args[0]),),
         )
 
-    if cur.rowcount:
-        message = "⏸ Кампания остановлена."
-    else:
-        message = "Активная кампания не найдена."
+    await update.message.reply_text(
+        "⏸ Кампания остановлена."
+        if cur.rowcount
+        else "Активная кампания не найдена."
+    )
 
-    await update.message.reply_text(message)
+
+async def stop_campaign(update, context):
+    if not is_admin(update):
+        await deny(update)
+        return
+
+    await update.message.reply_text(
+        "Для остановки активной кампании отправь:\n"
+        "/stop ID"
+    )
+
+
+async def process_command(update, context):
+    if not is_admin(update):
+        await deny(update)
+        return
+
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "Формат команды: /process ID\n"
+            "Например: /process 1"
+        )
+        return
+
+    campaign_id = int(context.args[0])
+
+    with get_db() as con:
+        campaign = con.execute(
+            "SELECT * FROM campaigns WHERE id=?",
+            (campaign_id,),
+        ).fetchone()
+
+        if campaign is None:
+            await update.message.reply_text(
+                "Кампания с таким ID не найдена."
+            )
+            return
+
+        if campaign["status"] == "processing":
+            await update.message.reply_text(
+                "Эта кампания уже обрабатывается."
+            )
+            return
+
+    if PROCESS_LOCK.locked():
+        await update.message.reply_text(
+            "⏳ Уже обрабатывается другая кампания. "
+            "Попробуй немного позже."
+        )
+        return
+
+    async with PROCESS_LOCK:
+        with get_db() as con:
+            con.execute(
+                "UPDATE campaigns SET status='processing' WHERE id=?",
+                (campaign_id,),
+            )
+
+        await update.message.reply_text(
+            f"🎬 Начинаю обработку кампании #{campaign_id}.\n\n"
+            "1. Скачиваю исходное видео.\n"
+            "2. Распознаю речь.\n"
+            "3. ИИ ищет интересные моменты.\n"
+            "4. Создаю вертикальные ролики.\n\n"
+            "Это может занять некоторое время."
+        )
+
+        try:
+            clips = await asyncio.to_thread(
+                process_campaign,
+                campaign["source_url"],
+                campaign_id,
+            )
+
+            if not clips:
+                raise RuntimeError("Подходящие фрагменты не найдены.")
+
+            with get_db() as con:
+                con.execute(
+                    "UPDATE campaigns SET status='review' WHERE id=?",
+                    (campaign_id,),
+                )
+
+            await update.message.reply_text(
+                f"✅ ИИ нашёл {len(clips)} фрагментов!\n"
+                "Отправляю ролики на твою проверку."
+            )
+
+            for index, clip in enumerate(clips, start=1):
+                caption = (
+                    f"🎬 Кампания #{campaign_id}\n"
+                    f"Клип {index}/{len(clips)}\n"
+                    f"Время: {clip['start']:.1f}–{clip['end']:.1f} сек.\n\n"
+                    f"Почему выбран: {clip['reason']}\n"
+                    f"Идея начала: {clip['hook']}"
+                )
+
+                try:
+                    with open(clip["path"], "rb") as video:
+                        await update.effective_message.reply_video(
+                            video=video,
+                            caption=caption[:1000],
+                            supports_streaming=True,
+                        )
+                except Exception:
+                    logging.exception(
+                        "Не удалось отправить клип %s",
+                        clip["path"],
+                    )
+                    await update.message.reply_text(
+                        f"⚠️ Не удалось отправить клип №{index}. "
+                        "Возможно, файл слишком большой."
+                    )
+
+            await update.message.reply_text(
+                "🏁 Обработка завершена.\n"
+                "Проверь ролики перед публикацией."
+            )
+
+        except Exception as error:
+            logging.exception("Ошибка обработки кампании")
+
+            with get_db() as con:
+                con.execute(
+                    "UPDATE campaigns SET status='failed' WHERE id=?",
+                    (campaign_id,),
+                )
+
+            await update.message.reply_text(
+                "❌ Не удалось обработать видео.\n"
+                f"Причина: {str(error)[:700]}\n\n"
+                "Посмотри подробности в Railway → Deployments → Logs."
+            )
 
 
 async def statistics(update, context):
@@ -320,8 +433,12 @@ async def statistics(update, context):
             "SELECT COUNT(*) FROM campaigns WHERE status='draft'"
         ).fetchone()[0]
 
-        paused = con.execute(
-            "SELECT COUNT(*) FROM campaigns WHERE status='paused'"
+        review = con.execute(
+            "SELECT COUNT(*) FROM campaigns WHERE status='review'"
+        ).fetchone()[0]
+
+        failed = con.execute(
+            "SELECT COUNT(*) FROM campaigns WHERE status='failed'"
         ).fetchone()[0]
 
     await update.message.reply_text(
@@ -329,7 +446,8 @@ async def statistics(update, context):
         f"Всего кампаний: {total}\n"
         f"Активных: {active}\n"
         f"Черновиков: {drafts}\n"
-        f"На паузе: {paused}",
+        f"На проверке: {review}\n"
+        f"Ошибок: {failed}",
         reply_markup=MENU,
     )
 
@@ -343,9 +461,10 @@ async def help_command(update, context):
         "ℹ️ TohaPlay AutoClips\n\n"
         "/start — главное меню\n"
         "/cancel — отменить создание кампании\n"
-        "/stop ID — остановить кампанию\n\n"
-        "Сейчас доступны управление кампаниями "
-        "и сохранение их настроек.",
+        "/process ID — обработать видео\n"
+        "/stop ID — остановить активную кампанию\n\n"
+        "После обработки бот отправит найденные ролики "
+        "в Telegram для проверки.",
         reply_markup=MENU,
     )
 
@@ -392,24 +511,21 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("stop", stop_command))
+    app.add_handler(CommandHandler("process", process_command))
     app.add_handler(conversation)
 
     app.add_handler(
         MessageHandler(filters.Regex("^📁 Мои кампании$"), list_campaigns)
     )
-
     app.add_handler(
         MessageHandler(filters.Regex("^▶️ Активные кампании$"), active_campaigns)
     )
-
     app.add_handler(
         MessageHandler(filters.Regex("^⏸ Остановить кампанию$"), stop_campaign)
     )
-
     app.add_handler(
         MessageHandler(filters.Regex("^📊 Статистика$"), statistics)
     )
-
     app.add_handler(
         MessageHandler(filters.Regex("^ℹ️ Помощь$"), help_command)
     )
