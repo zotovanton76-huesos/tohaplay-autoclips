@@ -1,5 +1,5 @@
-
 python-telegram-bot==21.10
 yt-dlp
 gdown>=5.2.0,<6
 faster-whisper>=1.1.0,<2
+av>=11,<19
