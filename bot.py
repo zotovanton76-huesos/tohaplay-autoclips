@@ -26,7 +26,7 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s: %(message)s",
 )
 
-NAME, SOURCE, CHANNEL, HASHTAGS, NOTES = range(5)
+NAME, SOURCE_TYPE, SOURCE, CHANNEL, HASHTAGS, NOTES = range(6)
 
 PROCESS_LOCK = asyncio.Lock()
 
