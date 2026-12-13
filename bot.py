@@ -38,6 +38,15 @@ MENU = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
 )
+SOURCE_MENU = ReplyKeyboardMarkup(
+    [
+        ["▶️ YouTube", "🎵 TikTok"],
+        ["🟣 Twitch", "📁 Google Drive"],
+        ["🔗 Прямая MP4-ссылка"],
+    ],
+    resize_keyboard=True,
+    one_time_keyboard=True,
+)
 
 
 def get_db():
@@ -58,6 +67,7 @@ def init_db():
                 notes TEXT DEFAULT '',
                 status TEXT DEFAULT 'draft',
                 created_at TEXT NOT NULL
+                source_type TEXT NOT NULL DEFAULT 'youtube',
             )
         """)
 
