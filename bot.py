@@ -137,7 +137,33 @@ async def get_name(update, context):
     context.user_data["name"] = value
 
     await update.message.reply_text(
-        "🎬 Отправь ссылку на исходное YouTube-видео:"
+        "🎬 Выбери источник исходного видео:",
+        reply_markup=SOURCE_MENU,
+    )
+    return SOURCE_TYPE
+
+
+async def get_source_type(update, context):
+    choices = {
+        "▶️ YouTube": "youtube",
+        "🎵 TikTok": "tiktok",
+        "🟣 Twitch": "twitch",
+        "📁 Google Drive": "google_drive",
+        "🔗 Прямая MP4-ссылка": "direct",
+    }
+
+    value = update.message.text.strip()
+
+    if value not in choices:
+        await update.message.reply_text(
+            "Выбери источник кнопкой на клавиатуре."
+        )
+        return SOURCE_TYPE
+
+    context.user_data["source_type"] = choices[value]
+
+    await update.message.reply_text(
+        "🔗 Теперь отправь ссылку на видео:"
     )
     return SOURCE
 
