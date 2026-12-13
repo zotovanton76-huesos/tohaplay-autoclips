@@ -38,6 +38,7 @@ MENU = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
 )
+
 SOURCE_MENU = ReplyKeyboardMarkup(
     [
         ["▶️ YouTube", "🎵 TikTok"],
@@ -47,6 +48,14 @@ SOURCE_MENU = ReplyKeyboardMarkup(
     resize_keyboard=True,
     one_time_keyboard=True,
 )
+
+SOURCE_NAMES = {
+    "youtube": "YouTube",
+    "tiktok": "TikTok",
+    "twitch": "Twitch",
+    "google_drive": "Google Drive",
+    "direct": "Прямая MP4-ссылка",
+}
 
 
 def get_db():
@@ -66,10 +75,11 @@ def init_db():
                 hashtags TEXT DEFAULT '',
                 notes TEXT DEFAULT '',
                 status TEXT DEFAULT 'draft',
-                created_at TEXT NOT NULL
-                source_type TEXT NOT NULL DEFAULT 'youtube',
+                created_at TEXT NOT NULL,
+                source_type TEXT NOT NULL DEFAULT 'youtube'
             )
         """)
+
         columns = [
             row["name"]
             for row in con.execute(
@@ -120,7 +130,8 @@ async def new_campaign(update, context):
     context.user_data.clear()
 
     await update.message.reply_text(
-        "📌 Введи название новой кампании:"
+        "📌 Введи название новой кампании:",
+        reply_markup=MENU,
     )
     return NAME
 
@@ -186,7 +197,15 @@ async def get_source(update, context):
 
 
 async def get_channel(update, context):
-    context.user_data["channel"] = update.message.text.strip()
+    value = update.message.text.strip()
+
+    if not value:
+        await update.message.reply_text(
+            "Укажи канал для упоминания."
+        )
+        return CHANNEL
+
+    context.user_data["channel"] = value
 
     await update.message.reply_text(
         "🏷 Введи обязательные хэштеги.\n"
@@ -214,13 +233,16 @@ async def get_notes(update, context):
         cur = con.execute(
             """
             INSERT INTO campaigns
-            (name, source_url, channel, hashtags,
-             notes, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (
+                name, source_url, source_type, channel,
+                hashtags, notes, status, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["name"],
                 data["source_url"],
+                data["source_type"],
                 data["channel"],
                 data["hashtags"],
                 "" if value == "-" else value,
@@ -228,6 +250,7 @@ async def get_notes(update, context):
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
+
         campaign_id = cur.lastrowid
 
     context.user_data.clear()
@@ -238,6 +261,7 @@ async def get_notes(update, context):
         f"/process {campaign_id}",
         reply_markup=MENU,
     )
+
     return ConversationHandler.END
 
 
@@ -248,6 +272,7 @@ async def cancel(update, context):
         "Создание кампании отменено.",
         reply_markup=MENU,
     )
+
     return ConversationHandler.END
 
 
@@ -266,10 +291,13 @@ async def list_campaigns(update, context):
         return
 
     for row in rows:
+        source_type = row["source_type"]
+
         await update.message.reply_text(
             f"📁 {row['name']}\n"
             f"ID: {row['id']}\n"
             f"Статус: {row['status']}\n"
+            f"Источник: {SOURCE_NAMES.get(source_type, source_type)}\n"
             f"Видео: {row['source_url']}\n"
             f"Канал: {row['channel']}\n"
             f"Хэштеги: {row['hashtags']}\n\n"
@@ -317,7 +345,7 @@ async def stop_command(update, context):
             """
             UPDATE campaigns
             SET status='paused'
-            WHERE id=? AND status='active'
+            WHERE id=? AND status IN ('active', 'processing')
             """,
             (int(context.args[0]),),
         )
@@ -335,7 +363,7 @@ async def stop_campaign(update, context):
         return
 
     await update.message.reply_text(
-        "Для остановки активной кампании отправь:\n"
+        "Для остановки кампании отправь:\n"
         "/stop ID"
     )
 
@@ -372,6 +400,8 @@ async def process_command(update, context):
             )
             return
 
+        campaign_data = dict(campaign)
+
     if PROCESS_LOCK.locked():
         await update.message.reply_text(
             "⏳ Уже обрабатывается другая кампания. "
@@ -388,7 +418,8 @@ async def process_command(update, context):
 
         await update.message.reply_text(
             f"🎬 Начинаю обработку кампании #{campaign_id}.\n\n"
-            "1. Скачиваю исходное видео.\n"
+            f"Источник: {SOURCE_NAMES.get(campaign_data['source_type'])}\n"
+            "1. Получаю исходное видео.\n"
             "2. Распознаю речь.\n"
             "3. ИИ ищет интересные моменты.\n"
             "4. Создаю вертикальные ролики.\n\n"
@@ -398,12 +429,15 @@ async def process_command(update, context):
         try:
             clips = await asyncio.to_thread(
                 process_campaign,
-                campaign["source_url"],
+                campaign_data["source_url"],
                 campaign_id,
+                campaign_data["source_type"],
             )
 
             if not clips:
-                raise RuntimeError("Подходящие фрагменты не найдены.")
+                raise RuntimeError(
+                    "Подходящие фрагменты не найдены."
+                )
 
             with get_db() as con:
                 con.execute(
@@ -432,11 +466,13 @@ async def process_command(update, context):
                             caption=caption[:1000],
                             supports_streaming=True,
                         )
+
                 except Exception:
                     logging.exception(
                         "Не удалось отправить клип %s",
                         clip["path"],
                     )
+
                     await update.message.reply_text(
                         f"⚠️ Не удалось отправить клип №{index}. "
                         "Возможно, файл слишком большой."
@@ -459,7 +495,7 @@ async def process_command(update, context):
             await update.message.reply_text(
                 "❌ Не удалось обработать видео.\n"
                 f"Причина: {str(error)[:700]}\n\n"
-                "Посмотри подробности в Railway → Deployments → Logs."
+                "Подробности: Railway → Deployments → Logs."
             )
 
 
@@ -490,7 +526,7 @@ async def statistics(update, context):
         ).fetchone()[0]
 
     await update.message.reply_text(
-        f"📊 Статистика TohaPlay AutoClips\n\n"
+        "📊 Статистика TohaPlay AutoClips\n\n"
         f"Всего кампаний: {total}\n"
         f"Активных: {active}\n"
         f"Черновиков: {drafts}\n"
@@ -510,7 +546,7 @@ async def help_command(update, context):
         "/start — главное меню\n"
         "/cancel — отменить создание кампании\n"
         "/process ID — обработать видео\n"
-        "/stop ID — остановить активную кампанию\n\n"
+        "/stop ID — остановить кампанию\n\n"
         "После обработки бот отправит найденные ролики "
         "в Telegram для проверки.",
         reply_markup=MENU,
@@ -537,22 +573,45 @@ def main():
         ],
         states={
             NAME: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, get_name)
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    get_name,
+                )
+            ],
+            SOURCE_TYPE: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    get_source_type,
+                )
             ],
             SOURCE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, get_source)
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    get_source,
+                )
             ],
             CHANNEL: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, get_channel)
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    get_channel,
+                )
             ],
             HASHTAGS: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, get_hashtags)
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    get_hashtags,
+                )
             ],
             NOTES: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, get_notes)
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    get_notes,
+                )
             ],
         },
-        fallbacks=[CommandHandler("cancel", cancel)],
+        fallbacks=[
+            CommandHandler("cancel", cancel),
+        ],
         allow_reentry=True,
     )
 
@@ -563,24 +622,45 @@ def main():
     app.add_handler(conversation)
 
     app.add_handler(
-        MessageHandler(filters.Regex("^📁 Мои кампании$"), list_campaigns)
+        MessageHandler(
+            filters.Regex("^📁 Мои кампании$"),
+            list_campaigns,
+        )
     )
+
     app.add_handler(
-        MessageHandler(filters.Regex("^▶️ Активные кампании$"), active_campaigns)
+        MessageHandler(
+            filters.Regex("^▶️ Активные кампании$"),
+            active_campaigns,
+        )
     )
+
     app.add_handler(
-        MessageHandler(filters.Regex("^⏸ Остановить кампанию$"), stop_campaign)
+        MessageHandler(
+            filters.Regex("^⏸ Остановить кампанию$"),
+            stop_campaign,
+        )
     )
+
     app.add_handler(
-        MessageHandler(filters.Regex("^📊 Статистика$"), statistics)
+        MessageHandler(
+            filters.Regex("^📊 Статистика$"),
+            statistics,
+        )
     )
+
     app.add_handler(
-        MessageHandler(filters.Regex("^ℹ️ Помощь$"), help_command)
+        MessageHandler(
+            filters.Regex("^ℹ️ Помощь$"),
+            help_command,
+        )
     )
 
     logging.info("TohaPlay AutoClips запущен")
 
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES
+    )
 
 
 if __name__ == "__main__":
