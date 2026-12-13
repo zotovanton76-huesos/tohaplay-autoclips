@@ -3,6 +3,9 @@ import os
 import sqlite3
 import logging
 import asyncio
+import uuid
+
+from pathlib import Path
 from datetime import datetime, timezone
 
 from telegram import Update, ReplyKeyboardMarkup
@@ -16,10 +19,13 @@ from telegram.ext import (
 )
 
 from campaign_runner import process_campaign
+from video_processor import WORK_DIR, VIDEO_EXTENSIONS
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 DB_PATH = os.getenv("DATABASE_PATH", "tohaplay.db")
+
+MAX_UPLOAD_SIZE = 20 * 1024 * 1024
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,7 +45,6 @@ MENU = ReplyKeyboardMarkup(
     resize_keyboard=True,
 )
 
-
 SOURCE_MENU = ReplyKeyboardMarkup(
     [
         ["▶️ YouTube", "🎵 TikTok"],
@@ -50,7 +55,6 @@ SOURCE_MENU = ReplyKeyboardMarkup(
     resize_keyboard=True,
     one_time_keyboard=True,
 )
-
 
 SOURCE_NAMES = {
     "youtube": "YouTube",
@@ -165,6 +169,7 @@ async def get_source_type(update, context):
         "🟣 Twitch": "twitch",
         "📁 Google Drive": "google_drive",
         "🔗 Прямая MP4-ссылка": "direct",
+        "📤 Загрузить видео в Telegram": "telegram_upload",
     }
 
     value = update.message.text.strip()
@@ -177,10 +182,99 @@ async def get_source_type(update, context):
 
     context.user_data["source_type"] = choices[value]
 
+    if choices[value] == "telegram_upload":
+        await update.message.reply_text(
+            "📤 Отправь исходное видео сюда как видео "
+            "или как файл MP4.\n\n"
+            "Максимальный размер — 20 МБ."
+        )
+        return SOURCE
+
     await update.message.reply_text(
         "🔗 Теперь отправь ссылку на видео:"
     )
     return SOURCE
+
+
+async def get_uploaded_source(update, context):
+    message = update.message
+
+    if message.video:
+        media = message.video
+        original_name = "video.mp4"
+
+    elif message.document:
+        media = message.document
+        original_name = media.file_name or "video.mp4"
+
+        mime_type = media.mime_type or ""
+        extension_check = Path(original_name).suffix.lower()
+
+        if (
+            not mime_type.startswith("video/")
+            and extension_check not in VIDEO_EXTENSIONS
+        ):
+            await message.reply_text(
+                "Это не похоже на видеофайл. "
+                "Отправь видео или MP4."
+            )
+            return SOURCE
+
+    else:
+        await message.reply_text(
+            "Отправь видео сообщением или прикрепи видеофайл."
+        )
+        return SOURCE
+
+    if media.file_size and media.file_size > MAX_UPLOAD_SIZE:
+        await message.reply_text(
+            "❌ Файл больше 20 МБ.\n"
+            "Попробуй отправить видео меньшего размера."
+        )
+        return SOURCE
+
+    extension = Path(original_name).suffix.lower()
+
+    if extension not in VIDEO_EXTENSIONS:
+        extension = ".mp4"
+
+    upload_dir = WORK_DIR / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    target = upload_dir / (
+        f"upload_{uuid.uuid4().hex}{extension}"
+    )
+
+    try:
+        telegram_file = await media.get_file()
+
+        await telegram_file.download_to_drive(
+            custom_path=str(target)
+        )
+
+        if not target.exists() or target.stat().st_size == 0:
+            raise RuntimeError("Файл пустой или не сохранился.")
+
+    except Exception:
+        logging.exception("Ошибка загрузки видео из Telegram")
+
+        if target.exists():
+            target.unlink()
+
+        await message.reply_text(
+            "❌ Не удалось загрузить видео. "
+            "Попробуй отправить его ещё раз."
+        )
+        return SOURCE
+
+    context.user_data["source_url"] = str(target)
+
+    await message.reply_text(
+        "✅ Видео успешно загружено!\n\n"
+        "Теперь укажи канал для упоминания:"
+    )
+
+    return CHANNEL
 
 
 async def get_source(update, context):
@@ -220,7 +314,10 @@ async def get_channel(update, context):
 
 async def get_hashtags(update, context):
     value = update.message.text.strip()
-    context.user_data["hashtags"] = "" if value == "-" else value
+
+    context.user_data["hashtags"] = (
+        "" if value == "-" else value
+    )
 
     await update.message.reply_text(
         "📝 Введи дополнительные правила кампании.\n"
@@ -261,7 +358,7 @@ async def get_notes(update, context):
 
     await update.message.reply_text(
         f"✅ Кампания #{campaign_id} сохранена!\n\n"
-        "Чтобы начать поиск интересных моментов, отправь:\n"
+        "Чтобы начать обработку, отправь:\n"
         f"/process {campaign_id}",
         reply_markup=MENU,
     )
@@ -302,7 +399,6 @@ async def list_campaigns(update, context):
             f"ID: {row['id']}\n"
             f"Статус: {row['status']}\n"
             f"Источник: {SOURCE_NAMES.get(source_type, source_type)}\n"
-            f"Видео: {row['source_url']}\n"
             f"Канал: {row['channel']}\n"
             f"Хэштеги: {row['hashtags']}\n\n"
             f"Запуск: /process {row['id']}"
@@ -551,7 +647,9 @@ async def help_command(update, context):
         "/cancel — отменить создание кампании\n"
         "/process ID — обработать видео\n"
         "/stop ID — остановить кампанию\n\n"
-        "После обработки бот отправит найденные ролики "
+        "Можно отправить видео прямо в Telegram "
+        "при создании кампании.\n"
+        "После обработки бот отправит ролики "
         "в Telegram для проверки.",
         reply_markup=MENU,
     )
@@ -590,9 +688,13 @@ def main():
             ],
             SOURCE: [
                 MessageHandler(
+                    filters.VIDEO | filters.Document.ALL,
+                    get_uploaded_source,
+                ),
+                MessageHandler(
                     filters.TEXT & ~filters.COMMAND,
                     get_source,
-                )
+                ),
             ],
             CHANNEL: [
                 MessageHandler(
