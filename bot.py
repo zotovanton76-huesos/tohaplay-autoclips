@@ -39,15 +39,18 @@ MENU = ReplyKeyboardMarkup(
     resize_keyboard=True,
 )
 
+
 SOURCE_MENU = ReplyKeyboardMarkup(
     [
         ["▶️ YouTube", "🎵 TikTok"],
         ["🟣 Twitch", "📁 Google Drive"],
         ["🔗 Прямая MP4-ссылка"],
+        ["📤 Загрузить видео в Telegram"],
     ],
     resize_keyboard=True,
     one_time_keyboard=True,
 )
+
 
 SOURCE_NAMES = {
     "youtube": "YouTube",
@@ -55,6 +58,7 @@ SOURCE_NAMES = {
     "twitch": "Twitch",
     "google_drive": "Google Drive",
     "direct": "Прямая MP4-ссылка",
+    "telegram_upload": "Загрузка через Telegram",
 }
 
 
